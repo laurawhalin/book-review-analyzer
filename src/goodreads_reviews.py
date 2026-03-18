@@ -5,9 +5,17 @@ import re
 import random
 from datetime import datetime
 import json
+from typing import Tuple
+
+# optional language detection
+try:
+    from langdetect import detect_langs  # type: ignore
+except Exception:
+    detect_langs = None
 from dateutil import parser as date_parser
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, quote_plus
+import html
 
 
 def _get_soup(url: str, session: Optional[requests.Session] = None, delay: float = 0.5) -> BeautifulSoup:
@@ -28,14 +36,49 @@ def search_book(title: str, author: str, session: Optional[requests.Session] = N
     """
     q = f"{title} {author}"
     search_url = "https://www.goodreads.com/search?q=" + quote_plus(q)
-    soup = _get_soup(search_url, session=session)
-    anchor = soup.select_one("a.bookTitle")
-    if not anchor:
+    sess = session or requests.Session()
+    soup = _get_soup(search_url, session=sess)
+
+    anchors = soup.select("a.bookTitle")
+    if not anchors:
         return None
-    href = anchor.get("href")
-    if not href:
-        return None
-    return urljoin("https://www.goodreads.com", href.split("?")[0])
+
+    # Try to find a non-study-guide result that matches the requested author
+    title_low = title.lower()
+    author_low = author.lower()
+
+    # First pass: prefer anchors whose nearby author matches requested author
+    for anchor in anchors:
+        href = anchor.get("href")
+        if not href:
+            continue
+        candidate = urljoin("https://www.goodreads.com", href.split("?")[0])
+        # find an author element near the anchor
+        author_node = None
+        try:
+            author_node = anchor.find_next("a", class_=("authorName", "authorName__container"))
+        except Exception:
+            author_node = None
+        author_text = (author_node.get_text(" ", strip=True) if author_node else "").lower()
+        # simple author match heuristic
+        if author_low in author_text or any(part in author_text for part in author_low.split()):
+            # check whether this candidate appears to be a study guide
+            sg = detect_study_guide(candidate, session=sess)
+            if not sg:
+                return candidate
+
+    # Second pass: pick the first candidate that is not a study guide
+    for anchor in anchors:
+        href = anchor.get("href")
+        if not href:
+            continue
+        candidate = urljoin("https://www.goodreads.com", href.split("?")[0])
+        sg = detect_study_guide(candidate, session=sess)
+        if not sg:
+            return candidate
+
+    # If all candidates are study-guides (or detection failed), return None to indicate no suitable book found
+    return None
 
 def _parse_review_node(node: BeautifulSoup) -> Dict:
     # Text: prefer expanded/full readable span if present
@@ -243,6 +286,174 @@ def sample_reviews_by_time(reviews: List[Dict], limit: int) -> List[Dict]:
     return out
 
 
+def _strip_emojis(text: str) -> str:
+    # broad emoji ranges
+    try:
+        emoji_pattern = re.compile(
+            "[\U0001F600-\U0001F64F"  # emoticons
+            "\U0001F300-\U0001F5FF"  # symbols & pictographs
+            "\U0001F680-\U0001F6FF"  # transport & map symbols
+            "\U0001F1E0-\U0001F1FF"  # flags (iOS)
+            "\U00002702-\U000027B0"
+            "\U000024C2-\U0001F251"
+            "]+",
+            flags=re.UNICODE,
+        )
+        return emoji_pattern.sub("", text)
+    except re.error:
+        # Fallback: remove common surrogate ranges
+        return re.sub(r"[\ud800-\udfff]", "", text)
+
+
+def clean_review_text(text: Optional[str], keep_emojis: bool = True) -> Optional[str]:
+    if not text:
+        return None
+    # If the text contains HTML, remove tags and unescape entities
+    try:
+        cleaned = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+    except Exception:
+        cleaned = re.sub(r"<[^>]+>", "", text)
+    cleaned = html.unescape(cleaned)
+    # normalize whitespace
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not keep_emojis:
+        cleaned = _strip_emojis(cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def clean_reviews(reviews: List[Dict], min_words: int = 4, keep_emojis: bool = True) -> List[Dict]:
+    out: List[Dict] = []
+    seen: set = set()
+    for r in reviews:
+        text = r.get("text")
+        cleaned = clean_review_text(text, keep_emojis=keep_emojis)
+        if not cleaned:
+            continue
+        # drop extremely short reviews (<= min_words-1 words)
+        word_count = len([w for w in cleaned.split() if w.strip()])
+        if word_count < min_words:
+            continue
+        key = cleaned.strip().lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        nr = dict(r)
+        nr["text"] = cleaned
+        out.append(nr)
+    return out
+
+
+def _is_english_langdetect(text: str, prob_threshold: float = 0.70) -> bool:
+    try:
+        probs = detect_langs(text)
+        if not probs:
+            return False
+        top = probs[0]
+        return top.lang == "en" and top.prob >= prob_threshold
+    except Exception:
+        return False
+
+
+def _is_english_heuristic(text: str, word_threshold: float = 0.3) -> bool:
+    # Heuristic: require a high fraction of words to be Latin (ASCII letters).
+    # This filters out non-Latin languages (Arabic, Cyrillic, etc.) even if they contain some English words.
+    if not text or not isinstance(text, str):
+        return False
+    # find word-like tokens (unicode letters)
+    words = re.findall(r"[\w'-]+", text, flags=re.UNICODE)
+    if not words:
+        return False
+    latin_words = 0
+    total = 0
+    for w in words:
+        # consider a word Latin if it contains at least one ASCII letter and no letters outside ASCII+basic punctuation
+        if re.search(r"[A-Za-z]", w):
+            # count as latin-only if proportion of ASCII letters in token is high
+            ascii_letters = len(re.findall(r"[A-Za-z]", w))
+            total_letters = len(re.findall(r"[A-Za-z\u00C0-\u017F]", w)) or ascii_letters
+            if total_letters == 0:
+                continue
+            if (ascii_letters / total_letters) >= 0.7:
+                latin_words += 1
+        total += 1
+    if total == 0:
+        return False
+    frac = latin_words / total
+    # require 70%+ words to be latin-like to treat as English
+    return frac >= 0.7
+
+
+def is_english(text: Optional[str]) -> bool:
+    if not text:
+        return False
+    # prefer langdetect when available
+    if detect_langs:
+        if _is_english_langdetect(text):
+            return True
+        # if langdetect present but low confidence, fall back to heuristic
+    return _is_english_heuristic(text)
+
+
+def detect_study_guide(book_url: str, session: Optional[requests.Session] = None) -> Optional[str]:
+    """Return a short reason string if the book page looks like a study guide, else None.
+
+    Detection heuristics:
+    - Look for keywords in title/`titleComplete` (e.g. 'SparkNotes', 'CliffsNotes', 'Study Guide')
+    - Check primary contributor name (e.g. 'SparkNotes')
+    - Check description/publisher for guide-like phrases
+    """
+    sess = session or requests.Session()
+    try:
+        soup = _get_soup(book_url, session=sess, delay=0.2)
+    except Exception:
+        return None
+
+    # try __NEXT_DATA__ JSON first (new frontend)
+    script = soup.find("script", {"id": "__NEXT_DATA__"})
+    keywords = ["sparknotes", "cliffsnotes", "study guide", "studyguide", "study-guide", "guide", "companion", "summary"]
+    reasons = []
+    if script and script.string:
+        try:
+            data = json.loads(script.string)
+            apollo = data.get("props", {}).get("pageProps", {}).get("apolloState", {})
+            # find Book node
+            for k, v in apollo.items():
+                if isinstance(v, dict) and v.get("__typename") == "Book":
+                    # titleComplete
+                    tc = v.get("titleComplete") or v.get("title") or ""
+                    desc = v.get("description") or v.get("description({\"stripped\":true})") or ""
+                    primary = None
+                    p = v.get("primaryContributorEdge") or {}
+                    node = p.get("node") if isinstance(p, dict) else None
+                    if node and isinstance(node, dict):
+                        primary = node.get("name")
+                    lower = (tc + " " + str(primary or "") + " " + str(desc)).lower()
+                    for kw in keywords:
+                        if kw in lower:
+                            reasons.append(f"found keyword '{kw}' in title/primary contributor/description")
+                    # publisher or other details
+                    details = v.get("details") or {}
+                    pub = details.get("publisher") if isinstance(details, dict) else None
+                    if pub and any(kw in str(pub).lower() for kw in keywords):
+                        reasons.append(f"publisher looks like a guide: {pub}")
+                    break
+        except Exception:
+            pass
+
+    # fallback: inspect visible text
+    if not reasons:
+        page_text = soup.get_text(" ", strip=True).lower()
+        for kw in keywords:
+            if kw in page_text:
+                reasons.append(f"found keyword '{kw}' in page text")
+                break
+
+    if reasons:
+        return "; ".join(reasons)
+    return None
+
+
 if __name__ == "__main__":
     # Quick smoke test when run directly (won't run requests if imported)
     import argparse
@@ -253,10 +464,22 @@ if __name__ == "__main__":
     parser.add_argument("--author", required=True)
     parser.add_argument("--max-fetch", type=int, default=200, help="how many reviews to fetch while paginating")
     parser.add_argument("--limit", type=int, default=None, help="if set, return this many temporally-stratified random reviews")
+    parser.add_argument("--min-words", type=int, default=4, help="minimum words required in a review to keep it (default 4)")
+    parser.add_argument("--remove-emojis", action="store_true", help="remove emojis from review text")
+    parser.add_argument("--only-english", action="store_true", help="keep only reviews detected as English")
     args = parser.parse_args()
     url = search_book(args.title, args.author)
     if not url:
         print("Book not found on Goodreads")
     else:
+        # sanity-check whether the found book is a study guide / SparkNotes / CliffsNotes
+        sg = detect_study_guide(url)
+        # per user request, silently skip study-guide pages (search_book won't return them)
+
         revs = fetch_reviews(url, max_fetch=args.max_fetch, limit=args.limit)
+        # clean results per user preference: remove short reviews, HTML, duplicates
+        revs = clean_reviews(revs, min_words=args.min_words, keep_emojis=not args.remove_emojis)
+        # optionally filter to English-only
+        if args.only_english:
+            revs = [r for r in revs if is_english(r.get("text"))]
         print(json.dumps(revs, ensure_ascii=False, indent=2))
